@@ -18,21 +18,24 @@ async function body(req) {
     return JSON.parse(Buffer.concat(parts).toString("utf8"));
   } catch {return null;}
 }
-export default async function handler(req,context) {
+async function handle(req,traces) {
   const {pathname}=new URL(req.url), method=req.method;
-  const traces=[];
   function observe(r) {
     const headers=Object.fromEntries(Object.entries(r.headers).filter(([k])=>k.startsWith("x-")&&!/token|auth|secret|cookie|forwarded|key/i.test(k)||k==="retry-after"));
     if(traces.length<32) traces.push({at:Date.now(),method:r.method,path:r.path,status:r.status,data:r.data,headers});
   }
   try {
     if(pathname==="/reset" && method==="POST") {
-      const base=validBase((await body(req))?.hypervisor);
+      const input=await body(req);
+      const base=validBase(input?.hypervisor);
+      const extras=Object.keys(input??{}).filter(k=>k!=="hypervisor");
+      traces.push({event:"reset",valid:Boolean(base),fields:extras});
       if(!base) return fail(400,"invalid hypervisor");
       return await serialized(async state=>{state.base=base;state.journal=[];return reply(204);});
     }
     if(pathname==="/vms" && method==="POST") {
       const input=await body(req);
+      traces.push({event:"create",fields:Object.keys(input??{}),valid:Boolean(validName(input?.id)&&validName(input?.group))});
       if(!validName(input?.id)||!validName(input?.group)) return fail(400,"id and group required");
       return await serialized(async state=>{
         if(!state.base) return fail(503,"reset required");
@@ -60,8 +63,15 @@ export default async function handler(req,context) {
   } catch(e) {
     console.error("placement request failed", e.name, String(e.message).replace(/https?:\/\/\S+/g,"[upstream]").slice(0,140));
     return fail(503,"service temporarily unavailable");
-  } finally {
-    if(traces.length) context.waitUntil(store().setJSON("events/"+Date.now()+"-"+randomUUID(),traces).catch(()=>{}));
   }
+}
+export default async function handler(req,context) {
+  const start=Date.now(), traces=[];
+  const result=await handle(req,traces);
+  const pathname=new URL(req.url).pathname;
+  traces.push({event:"response",method:req.method,path:pathname,status:result.status,elapsed:Date.now()-start});
+  const namespace="trace-v3/";
+  context.waitUntil(store().setJSON(namespace+start+"-"+randomUUID(),traces).catch(()=>{}));
+  return result;
 }
 
