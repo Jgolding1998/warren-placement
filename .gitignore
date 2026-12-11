@@ -1,0 +1,5 @@
+.netlify/
+node_modules/
+.env
+.env.*
+netlify/functions/build-version.json

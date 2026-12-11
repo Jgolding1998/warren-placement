@@ -1,0 +1,6 @@
+[build]
+  command = "node scripts/build.mjs"
+  publish = "public"
+  functions = "netlify/functions"
+[functions.version]
+  included_files = ["netlify/functions/build-version.json"]
