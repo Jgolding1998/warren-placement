@@ -1,5 +1,5 @@
 import {randomUUID} from "node:crypto";
-import {serialized,currentBase,store} from "../../src/state.mjs";
+import {serialized,currentState,store} from "../../src/state.mjs";
 import {validName,validBase,createVM,deleteVM,getVM,fail,reply} from "../../src/placement.mjs";
 export const config={path:["/reset","/vms","/vms/:id"]};
 async function body(req) {
@@ -23,29 +23,38 @@ export default async function handler(req,context) {
   const traces=[];
   function observe(r) {
     const headers=Object.fromEntries(Object.entries(r.headers).filter(([k])=>k.startsWith("x-")&&!/token|auth|secret|cookie|forwarded|key/i.test(k)||k==="retry-after"));
-    const interesting=r.status!==200 || Object.keys(headers).some(k=>k.includes("warren")) || r.path==="/hosts";
-    if(interesting && traces.length<30) traces.push({method:r.method,path:r.path,status:r.status,data:r.data,headers});
+    if(traces.length<32) traces.push({at:Date.now(),method:r.method,path:r.path,status:r.status,data:r.data,headers});
   }
   try {
     if(pathname==="/reset" && method==="POST") {
       const base=validBase((await body(req))?.hypervisor);
       if(!base) return fail(400,"invalid hypervisor");
-      return await serialized(async state=>{state.base=base;return reply(204);});
+      return await serialized(async state=>{state.base=base;state.journal=[];return reply(204);});
     }
     if(pathname==="/vms" && method==="POST") {
       const input=await body(req);
       if(!validName(input?.id)||!validName(input?.group)) return fail(400,"id and group required");
-      return await serialized(state=>state.base?createVM(state.base,input.id,input.group,observe):fail(503,"reset required"));
+      return await serialized(async state=>{
+        if(!state.base) return fail(503,"reset required");
+        const result=await createVM(state.base,input.id,input.group,observe,state.journal);
+        if(result.status===201) state.journal.push({...await result.clone().json(),at:Date.now()});
+        return result;
+      });
     }
     if(pathname.startsWith("/vms/")) {
       let id;
       try {id=decodeURIComponent(pathname.slice(5));} catch {return fail(400,"invalid id");}
       if(!validName(id)) return fail(400,"invalid id");
       if(method==="GET") {
-        const base=await currentBase();
-        return base?await getVM(base,id,observe):fail(503,"reset required");
+        const state=await currentState();
+        return state?.base?await getVM(state.base,id,observe,state.journal):fail(503,"reset required");
       }
-      if(method==="DELETE") return await serialized(s=>s.base?deleteVM(s.base,id,observe):fail(503,"reset required"));
+      if(method==="DELETE") return await serialized(async state=>{
+        if(!state.base) return fail(503,"reset required");
+        const result=await deleteVM(state.base,id,observe);
+        if(result.status===204) state.journal.push({id,deleted:true,at:Date.now()});
+        return result;
+      });
     }
     return fail(405,"method not allowed");
   } catch(e) {
