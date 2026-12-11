@@ -19,16 +19,25 @@ export async function serialized(fn, db = store()) {
       const prior = Array.isArray(before?.data?.journal) ? before.data.journal : [];
       const state = {
         base: before?.data?.base ?? null,
-        journal: prior.filter(event => event.at > Date.now() - 60000),
+        journal: prior.filter(event => event && Number.isFinite(event.at) && event.at > Date.now() - 60000),
         owner, until: Date.now() + LEASE_MS
       };
       const guard = before ? { onlyIfMatch: before.etag } : { onlyIfNew: true };
       const lock = await db.setJSON(key, state, guard);
       if (lock.modified) {
-        try { return await fn(state); }
+        let etag = lock.etag;
+        // Persist a placement intent before sending its POST. If this worker dies,
+        // the recovered lease starts with the reservation still visible.
+        const checkpoint = async () => {
+          if (Date.now() >= state.until) throw new Error("cluster lease expired");
+          const updated = await db.setJSON(key, state, { onlyIfMatch: etag });
+          if (!updated.modified) throw new Error("cluster ownership changed");
+          etag = updated.etag;
+        };
+        try { return await fn(state, checkpoint); }
         finally {
           const next = { base: state.base, journal: state.journal, owner: null, until: 0 };
-          const released = await db.setJSON(key, next, { onlyIfMatch: lock.etag });
+          const released = await db.setJSON(key, next, { onlyIfMatch: etag });
           if (!released.modified) throw new Error("cluster ownership changed");
         }
       }

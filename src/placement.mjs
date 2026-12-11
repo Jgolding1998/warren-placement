@@ -73,7 +73,8 @@ async function inventory(base, key, observe, deadline) {
 
 function reconcile(snapshot, journal) {
   const byId = new Map(snapshot.items.map(vm => [vm.id, vm]));
-  const cutoff = Number.isFinite(snapshot.asOf) ? snapshot.asOf : Date.now() - 2000;
+  // Account for small clock differences between the writer and the inventory server.
+  const cutoff = Number.isFinite(snapshot.asOf) ? snapshot.asOf - 100 : Date.now() - 2000;
   for (const event of journal) {
     if (event.at <= cutoff || event.pending) continue;
     if (event.deleted) byId.delete(event.id);
@@ -89,28 +90,33 @@ function countsByHost(vms) {
   return counts;
 }
 
-function eligibleHosts(hosts, snapshot, vms, journal, group) {
+function pendingActive(event, asOf) {
+  const watermark = Number.isFinite(asOf) ? asOf - 100 : Date.now() - 15000;
+  return event.pending && (event.at + 2500 > Date.now() || event.at > watermark);
+}
+
+function eligibleHosts(hosts, snapshot, vms, journal, group, id) {
   const occupied = new Set(vms.filter(v => v.group === group).map(v => v.host));
   const fresh = countsByHost(vms);
   const previous = countsByHost(snapshot.items);
   const reserved = new Map();
   for (const e of journal) {
-    if (!e.pending || e.at <= (Number.isFinite(snapshot.asOf) ? snapshot.asOf : Date.now() - 2000)) continue;
+    if (e.id === id || !pendingActive(e, snapshot.asOf)) continue;
     if (vms.some(v => v.id === e.id)) continue;
     if (e.group === group) occupied.add(e.host);
     reserved.set(e.host, (reserved.get(e.host) ?? 0) + 1);
   }
   const result = [];
   for (const h of hosts.items) {
-    if (!validName(h.name) || occupied.has(h.name) || (h.state !== undefined && h.state !== "active")) continue;
+    if (!validName(h.name) || occupied.has(h.name) || (h.state != null && h.state !== "active")) continue;
     const counted = fresh.get(h.name) ?? 0;
     let load = counted;
-    if (Number.isInteger(h.vm_count) && h.vm_count >= 0 && !(snapshot.asOf >= hosts.asOf)) {
+    if (Number.isInteger(h.vm_count) && h.vm_count >= 0 && !(snapshot.asOf > hosts.asOf)) {
       // If only host counts are fresh, preserve any occupancy missing from the VM view.
       load = Math.max(counted, h.vm_count + Math.min(0, counted - (previous.get(h.name) ?? 0)));
     }
     load += reserved.get(h.name) ?? 0;
-    if (h.capacity !== undefined && (!Number.isSafeInteger(h.capacity) || load >= h.capacity)) continue;
+    if (h.capacity != null && (!Number.isSafeInteger(h.capacity) || load >= h.capacity)) continue;
     result.push({ host: h.name, load });
   }
   return result.sort((a, b) => a.load - b.load || compareNames(a.host, b.host));
@@ -123,12 +129,12 @@ export async function getVM(base, id, observe, journal = []) {
   return vm ? reply(200, record(vm)) : fail(404, "unknown VM");
 }
 
-export async function createVM(base, id, group, observe, journal = []) {
+export async function createVM(base, id, group, observe, journal = [], checkpoint) {
   if (!validBase(base) || !validName(id) || !validName(group)) return fail(400, "invalid request");
   const deadline = timeout();
-  const attempted = new Set(), excluded = new Set();
+  const attempted = new Set(), excluded = new Set(), unavailableHosts = new Set();
   const unavailable = () => fail(503, "placement unavailable");
-  const unresolved = [];
+  const unresolved = new Map(), staged = new Set();
   try {
     for (let attempt = 0; attempt < 6 && Date.now() < deadline; attempt++) {
       const [hosts, snapshot] = await Promise.all([
@@ -138,25 +144,38 @@ export async function createVM(base, id, group, observe, journal = []) {
       const existing = vms.find(v => v.id === id);
       if (existing) {
         if (existing.group === group && attempted.has(existing.host)) {
-          unresolved.length = 0;
+          unresolved.clear();
           return reply(201, record(existing));
         }
         return fail(409, "VM already exists");
       }
-      const candidates = eligibleHosts(hosts, snapshot, vms, journal, group);
+      if (journal.some(e => e.id === id && !staged.has(e) && pendingActive(e, snapshot.asOf))) return unavailable();
+      const candidates = eligibleHosts(hosts, snapshot, vms, journal, group, id);
       const target = candidates.find(c => !excluded.has(c.host));
-      if (!target) return excluded.size || attempted.size ? unavailable() : fail(409, "no eligible host");
+      if (!target) return unavailableHosts.size || attempted.size ? unavailable() : fail(409, "no eligible host");
       const host = target.host;
+      const intent = { id, group, host, at: Date.now(), pending: true };
+      if (checkpoint) {
+        journal.push(intent);
+        staged.add(intent);
+        await checkpoint();
+      }
       const res = await call(base, "/hosts/" + encodeURIComponent(host) + "/vms", "POST", { id, group }, observe, deadline);
       if (res.status === 201) {
-        unresolved.length = 0;
+        unresolved.clear();
         return reply(201, { id, group, host });
       }
       if (res.status === 409) {
+        // Capacity or maintenance can change between the inventory read and the start.
+        if (/\b(full|capacity|draining|maintenance)\b/i.test(String(res.data?.error ?? ""))) {
+          excluded.add(host);
+          continue;
+        }
         if (!attempted.size) return fail(409, "VM already exists");
         // A duplicate with a known host can resolve an earlier lost acknowledgement.
+        if (res.data?.group !== undefined && res.data.group !== group) return fail(409, "VM already exists");
         if (attempted.has(res.data?.host)) {
-          unresolved.length = 0;
+          unresolved.clear();
           return reply(201, { id, group, host: res.data.host });
         }
         if (res.data?.host) return fail(409, "VM already exists");
@@ -164,9 +183,12 @@ export async function createVM(base, id, group, observe, journal = []) {
         if (!transient(res.status) && res.status !== 404 && res.status !== 423) return fail(502, "hypervisor rejected placement");
         if (transient(res.status)) {
           attempted.add(host);
-          unresolved.push({ id, group, host, at: Date.now(), pending: true });
+          unresolved.set(host, { ...intent, at: Date.now() });
         }
-        if ([503, 404, 423].includes(res.status)) excluded.add(host);
+        if ([503, 404, 423].includes(res.status)) {
+          excluded.add(host);
+          unavailableHosts.add(host);
+        }
       }
       const delay = retryDelay(res.headers, 40 * (attempt + 1));
       if (delay > 1200 || Date.now() + delay >= deadline) break;
@@ -175,12 +197,13 @@ export async function createVM(base, id, group, observe, journal = []) {
     if (attempted.size && Date.now() < deadline) {
       const last = await inventory(base, "vms", observe, deadline);
       const vm = last.items.find(v => v.id === id && v.group === group && attempted.has(v.host));
-      if (vm) { unresolved.length = 0; return reply(201, record(vm)); }
+      if (vm) { unresolved.clear(); return reply(201, record(vm)); }
     }
     return unavailable();
   } finally {
     // Fail closed on follow-up placements while inventory predates an ambiguous mutation.
-    journal.push(...unresolved);
+    for (let i = journal.length - 1; i >= 0; i--) if (staged.has(journal[i])) journal.splice(i, 1);
+    journal.push(...unresolved.values());
   }
 }
 

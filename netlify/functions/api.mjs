@@ -30,7 +30,7 @@ function diagnostic(event) {
   for (const k of ["x-as-of", "x-warning", "retry-after", "x-incident-id", "x-request-id"]) {
     if (headers[k]) row[k] = String(headers[k]).slice(0, 200);
   }
-  if (data?.hosts) row.hosts = data.hosts.slice(0, 20).map(({ name, state, capacity, vm_count, incident, reason }) =>
+  if (Array.isArray(data?.hosts)) row.hosts = data.hosts.slice(0, 20).map(({ name, state, capacity, vm_count, incident, reason }) =>
     ({ name, state, capacity, vm_count, incident, reason }));
   if (Array.isArray(data?.vms)) row.vmCount = data.vms.length;
   if (data?.error) row.error = String(data.error).slice(0, 120);
@@ -58,9 +58,9 @@ async function handle(req, observe) {
   if (pathname === "/vms" && method === "POST") {
     const input = await readJSON(req);
     if (!validName(input?.id) || !validName(input?.group)) return fail(400, "id and group required");
-    return await serialized(async state => {
+    return await serialized(async (state, checkpoint) => {
       if (!state.base) return fail(503, "reset required");
-      const result = await createVM(state.base, input.id, input.group, observe, state.journal);
+      const result = await createVM(state.base, input.id, input.group, observe, state.journal, checkpoint);
       if (result.status === 201) state.journal.push({ ...await result.clone().json(), at: Date.now() });
       return result;
     });
@@ -76,7 +76,10 @@ async function handle(req, observe) {
     if (method === "DELETE") return await serialized(async state => {
       if (!state.base) return fail(503, "reset required");
       const result = await deleteVM(state.base, id, observe, state.journal);
-      if (result.status === 204 || result.status === 404) state.journal.push({ id, deleted: true, at: Date.now() });
+      if (result.status === 204) {
+        state.journal = state.journal.filter(e => !(e.pending && e.id === id));
+        state.journal.push({ id, deleted: true, at: Date.now() });
+      }
       return result;
     });
   }
