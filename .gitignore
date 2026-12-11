@@ -1,5 +1,6 @@
 .netlify/
 node_modules/
+work/
 .env
 .env.*
 netlify/functions/build-version.json
